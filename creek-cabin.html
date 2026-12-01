@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Creek Cabin</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07090b; color: #8f9c95; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+  canvas { display: block; cursor: pointer; }
+  #hud { display: flex; gap: 16px; flex-wrap: wrap; justify-content: center; padding: 0 16px; }
+  #hud b { color: #e8d9a8; font-weight: normal; }
+  #hint { opacity: .55; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<div id="hint">tap: next season &middot; space: pause &middot; N: jump to night</div>
+<script>
+// Creek Cabin: a cabin over a creek in the hills, drawn every frame into a 192x108 buffer,
+// dithered to a small palette and shown as dots. One loop = four seasons, one day each.
+const W = 192, H = 108, SEASON = 16, LEVELS = 6;
+const NAMES = ['spring', 'summer', 'autumn', 'winter'];
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const hud = document.getElementById('hud');
+const tiny = Object.assign(document.createElement('canvas'), { width: W, height: H });
+const tctx = tiny.getContext('2d');
+const haze = Object.assign(document.createElement('canvas'), { width: W / 4, height: H / 4 });
+const hctx = haze.getContext('2d');
+const out = tctx.createImageData(W, H);
+const img = new Float32Array(W * H * 3);
+const reg = new Uint8Array(W * H); // 0 sky, 1 lit ground/objects, 2 water
+
+let D = 4, mask;
+function resize() {
+  const dpr = devicePixelRatio || 1;
+  D = Math.max(2, Math.floor(Math.min(innerWidth * dpr / W, (innerHeight - 70) * dpr / H)));
+  cv.width = W * D; cv.height = H * D;
+  cv.style.width = W * D / dpr + 'px'; cv.style.height = H * D / dpr + 'px';
+  const m = Object.assign(document.createElement('canvas'), { width: D, height: D });
+  const mc = m.getContext('2d');
+  mc.fillStyle = '#121416'; mc.fillRect(0, 0, D, D);
+  mc.fillStyle = '#fff'; mc.beginPath(); mc.arc(D / 2, D / 2, D * 0.44, 0, 7); mc.fill();
+  mask = ctx.createPattern(m, 'repeat');
+}
+addEventListener('resize', resize); resize();
+
+// math
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const sm = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const mix = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+const scale = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+function hash(x, y) {
+  let h = (x * 374761393 + y * 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+// static noise and land shapes, computed once
+const N1 = new Float32Array(W * H), N2 = new Float32Array(W * H), HS = new Float32Array(W * H);
+for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+  const i = y * W + x;
+  N1[i] = vnoise(x * .3, y * .35) * .65 + vnoise(x * .9, y * .9) * .35;
+  N2[i] = vnoise(x * .5, y * 1.2);
+  HS[i] = hash(x, y);
+}
+const yFar = [], yMid = [], yHill = [], yC = [], hW = [];
+for (let x = 0; x < W; x++) {
+  yFar[x] = 36 + 7 * Math.sin(x * .033 + 1) + 4 * Math.sin(x * .091 + 2) + 1.5 * Math.sin(x * .23);
+  yMid[x] = 53 + 5 * Math.sin(x * .047 + 2) + 2.5 * Math.sin(x * .13 + .5) - 2.5 * vnoise(x * .35, 3);
+  yHill[x] = 66 + 2 * Math.sin(x * .04);
+  yC[x] = 87 + 3 * Math.sin(x * .045 + .7);
+  hW[x] = 4.5 + 1.2 * Math.sin(x * .1 + 1);
+}
+const colAt = x => Math.max(0, Math.min(W - 1, Math.round(x)));
+const inWater = (x, y) => { const c = colAt(x); return y >= yC[c] - hW[c] && y <= yC[c] + hW[c]; };
+
+// seasonal colors: spring, summer, autumn, winter
+const P = {
+  skyTop: [[.38, .62, .9], [.22, .52, .92], [.42, .58, .82], [.6, .68, .78]],
+  skyBot: [[.82, .9, .96], [.72, .86, .98], [.96, .84, .66], [.86, .89, .93]],
+  mtn:    [[.42, .5, .62], [.36, .46, .6], [.5, .46, .55], [.66, .7, .78]],
+  hillA:  [[.36, .6, .26], [.16, .4, .16], [.78, .4, .1], [.84, .87, .9]],
+  hillB:  [[.86, .56, .7], [.26, .52, .2], [.94, .74, .2], [.6, .6, .64]],
+  grass:  [[.44, .72, .3], [.3, .6, .2], [.66, .58, .28], [.92, .94, .97]],
+  leaf:   [[.46, .74, .32], [.2, .5, .18], [.86, .4, .1], [.5, .4, .3]],
+};
+let w = [1, 0, 0, 0];
+const S = k => { const a = P[k]; return [0, 1, 2].map(j => a[0][j] * w[0] + a[1][j] * w[1] + a[2][j] * w[2] + a[3][j] * w[3]); };
+
+// state for one frame
+let t = 0, si = 0, fr = 0, L = 1, Ld = 1, dusk = 0, rain = 0, wind = 1.5, sunX = 0, sunY = 0;
+function season() {
+  const sf = (t / SEASON) % 4; si = Math.floor(sf); fr = sf - si;
+  const tw = sm((fr - .72) / .22);
+  w = [0, 0, 0, 0]; w[si] = 1 - tw; w[(si + 1) % 4] += tw;
+  L = fr < .5 ? 1 : fr < .62 ? 1 - sm((fr - .5) / .12) : fr < .84 ? 0 : sm((fr - .84) / .16);
+  rain = w[0] * sm((fr - .2) / .05) * (1 - sm((fr - .42) / .05));
+  Ld = L * (1 - .35 * rain);
+  dusk = 4 * L * (1 - L);
+  const p = Math.min(fr, .62) / .62;
+  sunX = 14 + 164 * p; sunY = 36 - 28 * Math.sin(Math.PI * p);
+}
+
+function px(x, y, c, a = 1, r = 1) {
+  x = Math.floor(x); y = Math.floor(y);
+  if (x < 0 || y < 0 || x >= W || y >= H) return;
+  const i = y * W + x, o = i * 3;
+  img[o] += (c[0] - img[o]) * a; img[o + 1] += (c[1] - img[o + 1]) * a; img[o + 2] += (c[2] - img[o + 2]) * a;
+  if (r) reg[i] = r;
+}
+function add(x, y, c, k) {
+  x = Math.floor(x); y = Math.floor(y);
+  if (x < 0 || y < 0 || x >= W || y >= H || k <= 0) return;
+  const o = (y * W + x) * 3;
+  img[o] += c[0] * k; img[o + 1] += c[1] * k; img[o + 2] += c[2] * k;
+}
+function line(x0, y0, x1, y1, c, snow) {
+  const n = Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)));
+  for (let s = 0; s <= n; s++) {
+    const x = x0 + (x1 - x0) * s / n, y = y0 + (y1 - y0) * s / n;
+    px(x, y, c);
+    if (snow > .05) px(x, y - 1, [.95, .96, 1], snow * .9);
+  }
+}
+
+// land, sky and water
+function background() {
+  const top0 = mix(mix([.02, .03, .09], S('skyTop'), Ld), [.32, .28, .52], dusk * .7);
+  const bot0 = mix(mix([.07, .09, .2], S('skyBot'), Ld), [1, .55, .3], dusk * .75);
+  const grey = .3 + .7 * Ld;
+  const top = mix(top0, [.45 * grey, .5 * grey, .55 * grey], rain * .7);
+  const bot = mix(bot0, [.6 * grey, .64 * grey, .68 * grey], rain * .6);
+  const mtn = S('mtn'), hA = S('hillA'), hB = S('hillB'), gr = S('grass'), dayBot = S('skyBot');
+  const wW = w[3], wA = w[2], wS = w[0];
+  const red = [.66, .16, .08], deep = [.1, .28, .36], ice = [.76, .84, .9];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, o = i * 3;
+    let c, r = 1;
+    if (y < yFar[x]) {
+      c = mix(top, bot, clamp(y / 52));
+      if (L > 0) {
+        const dx = x - sunX, dy = (y - sunY) * 1.3, g = Math.exp(-Math.sqrt(dx * dx + dy * dy) / 18) * .45 * L * (1 - rain);
+        c = [c[0] + g, c[1] + g * .8, c[2] + g * .5];
+      }
+      r = 0;
+    } else if (y < yMid[x]) {
+      const d = y - yFar[x];
+      const slope = (yFar[Math.max(0, x - 1)] - yFar[Math.min(W - 1, x + 1)]) * .5;
+      c = scale(mtn, .85 + .2 * N1[i] - clamp(slope, -1, 1) * .18);
+      if (d < (1.5 + 5 * wW + 2 * wS) * (.6 + .8 * N2[i])) c = mix(c, [.94, .96, 1], .85);
+      c = mix(c, dayBot, .3);
+    } else if (y < yHill[x]) {
+      const n = N1[i];
+      c = n > .58 ? hB : hA;
+      if (wA > 0 && n < .32) c = mix(c, red, wA);
+      c = scale(c, .8 + .3 * N2[i] - .25 * (y - yMid[x]) / (yHill[x] - yMid[x]));
+      if (wW > .01 && HS[x] > .72 && ((x + y) & 1)) c = mix(c, [.3, .28, .3], wW * .7);
+    } else if (y < yC[x] - hW[x]) {
+      const k = (y - yHill[x]) / (yC[x] - hW[x] - yHill[x]);
+      c = scale(gr, 1.02 - .22 * k + .18 * (N2[i] - .5) + ((x * 3 + y * 5) % 7 === 0 ? -.12 : 0));
+      if (HS[i] > .975 && w[3] < .5) c = mix(c, HS[i] > .99 ? [.98, .9, .3] : [.95, .95, .98], (w[0] + w[1]) * .9);
+    } else if (y <= yC[x] + hW[x]) {
+      const d = (y - (yC[x] - hW[x])) / (2 * hW[x]);
+      c = mix(dayBot, deep, .35 + .4 * d);
+      c = scale(c, .92 + .1 * Math.sin(x * .35 - t * 1.6 * (1 - wW) + y * 2.1));
+      c = mix(c, ice, wW * .8);
+      r = 2;
+    } else {
+      c = scale(gr, .72 + .2 * N2[i]);
+      if (N1[i] > .62 && wW < .5) c = scale(c, .8);
+      if (wW < .5 && HS[i] > .9 && y > yC[x] + hW[x] + 3) { px(x, y - 1, scale(gr, 1.1), .7); px(x, y - 2, scale(gr, 1.2), .5); }
+    }
+    img[o] = c[0]; img[o + 1] = c[1]; img[o + 2] = c[2]; reg[i] = r;
+  }
+}
+
+function tree() {
+  const tx = 17, wW = w[3];
+  const bark = [.3, .2, .13];
+  for (let y = 30; y < 78; y++) {
+    const half = y > 71 ? 3.5 : 2.5;
+    for (let x = tx - half; x <= tx + half; x++) px(x, y, scale(bark, .75 + .35 * HS[y * W + colAt(x)]));
+  }
+  for (const b of [[17, 36, 4, 20], [17, 34, 32, 18], [17, 32, 16, 10], [8, 27, -2, 22], [26, 25, 38, 24], [12, 22, 10, 14]])
+    line(b[0], b[1], b[2], b[3], bark, wW);
+  const thin = si === 2 ? sm((fr - .25) / .5) * .85 : 0;
+  const keep = clamp(1 - Math.max(wW, thin));
+  const leaf = S('leaf');
+  for (let y = 4; y < 46; y++) for (let x = 0; x < 46; x++) {
+    const i = y * W + x, dx = (x - tx) / 23, dy = (y - 24) / 15;
+    if (dx * dx + dy * dy > .85 + .45 * (N1[i] - .5) || HS[i] > keep) continue;
+    let c = leaf;
+    if (w[2] > 0) c = mix(c, N2[i] > .5 ? [.95, .72, .18] : [.74, .18, .08], w[2] * .7);
+    if (w[0] > 0 && HS[(y + 50) * W % (W * H) + x] > .8) c = mix(c, [.96, .7, .82], w[0]);
+    px(x, y, scale(c, .7 + .4 * (1 - (y - 4) / 42) + .2 * (N1[i] - .5)));
+  }
+}
+
+const WINDOWS = [[122, 65, 4, 3], [137, 65, 4, 3]];
+function cabin() {
+  const wW = w[3];
+  for (let y = 62; y <= 73; y++) for (let x = 120; x <= 144; x++) {
+    let c = scale([.46, .3, .18], ((y - 62) % 2 ? .8 : 1) * (.9 + .15 * HS[y * W + x]));
+    if (x === 120 || x === 144) c = scale(c, .7);
+    if (y === 62) c = scale(c, .55);
+    px(x, y, c);
+  }
+  for (let y = 66; y <= 73; y++) for (let x = 130; x <= 133; x++) px(x, y, [.22, .14, .08]);
+  for (const [x0, y0, ww, hh] of WINDOWS)
+    for (let y = y0 - 1; y <= y0 + hh; y++) for (let x = x0 - 1; x <= x0 + ww; x++) {
+      const edge = y < y0 || y === y0 + hh || x < x0 || x === x0 + ww;
+      px(x, y, edge ? [.6, .5, .36] : [.2, .25, .3]);
+    }
+  for (let y = 51; y <= 61; y++) {
+    const hw = 2 + (y - 51) * 1.55;
+    for (let x = Math.round(132 - hw); x <= Math.round(132 + hw); x++) {
+      let c = scale([.4, .17, .12], .85 + .2 * N2[y * W + x]);
+      if (y === 61) c = scale(c, .7);
+      else if (HS[y * W + x] < .92) c = mix(c, [.93, .95, .99], wW * .9);
+      px(x, y, c);
+    }
+  }
+  for (let y = 46; y <= 55; y++) for (let x = 138; x <= 141; x++)
+    px(x, y, y === 46 && wW > .3 ? [.93, .95, .99] : scale([.5, .5, .52], .75 + .35 * HS[y * W + x]));
+  // footpath from the door to the creek
+  for (let y = 74; y < H; y++) {
+    const cx = 131 - (y - 74) * 1.6 + Math.sin(y * .5) * 1.5;
+    if (y >= yC[colAt(cx)] - hW[colAt(cx)]) break;
+    const half = .8 + (y - 74) * .15;
+    for (let x = cx - half; x <= cx + half; x++)
+      px(x, y, mix(scale([.5, .4, .28], .85 + .2 * HS[y * W + colAt(x)]), [.9, .92, .96], wW * .85));
+  }
+}
+
+// moving things
+const parts = [], ripples = [], acc = {};
+function spawn(kind, rate, dt, make) {
+  acc[kind] = (acc[kind] || 0) + rate * dt;
+  while (acc[kind] >= 1) { acc[kind]--; if (parts.length < 1500) parts.push(Object.assign({ k: kind, age: 0, ph: rnd(0, 6.3) }, make())); }
+}
+const landY = () => rnd(yHill[0] + 2, H - 1);
+const LEAF_COLS = [[.9, .45, .1], [.8, .2, .08], [.95, .75, .2], [.6, .3, .1]];
+
+function step(dt) {
+  wind = 1.5 + 1.2 * Math.sin(t * .23) + .6 * Math.sin(t * .71);
+  spawn('smoke', 7, dt, () => ({ x: rnd(138.5, 141), y: 45, life: 6 }));
+  spawn('leaf', 7 * w[2], dt, () => ({ x: rnd(0, 40), y: rnd(10, 38), land: landY(), life: 99, c: LEAF_COLS[Math.random() * 4 | 0] }));
+  spawn('petal', 4 * w[0], dt, () => ({ x: rnd(0, 40), y: rnd(10, 38), land: landY(), life: 99, c: [.98, .72, .84] }));
+  spawn('snow', 45 * w[3], dt, () => ({ x: rnd(-20, W), y: -1, land: rnd(0, H + 4), life: 99, vy: rnd(7, 13), big: Math.random() < .15 }));
+  spawn('rain', 140 * rain, dt, () => ({ x: rnd(-10, W + 20), y: -2, land: rnd(40, H + 2), life: 99 }));
+  const flies = parts.filter(p => p.k === 'fly').length, want = Math.round(30 * w[1] * (1 - L));
+  if (flies < want) spawn('fly', 20, dt, () => ({ x: rnd(0, W), y: rnd(60, 104), vx: 0, vy: 0, life: rnd(6, 12) }));
+  if ((w[0] + w[1]) > .5 && L > .8 && Math.random() < dt / 5) {
+    const x0 = rnd(30, 170);
+    parts.push({ k: 'fish', x0, y0: yC[colAt(x0)], x: x0, y: yC[colAt(x0)], age: 0, life: .9, ph: 0 });
+  }
+  for (const p of parts) {
+    p.age += dt;
+    if (p.k === 'smoke') { p.x += (wind * .9 + 1) * dt; p.y -= 3.2 * dt; }
+    else if (p.k === 'fly') {
+      p.vx = clamp(p.vx + rnd(-30, 30) * dt, -4, 4); p.vy = clamp(p.vy + rnd(-30, 30) * dt, -3, 3);
+      p.x += p.vx * dt; p.y = clamp(p.y + p.vy * dt, 58, 105);
+      if (want === 0 && p.life > p.age + 1) p.life = p.age + rnd(.2, 1.5);
+    } else if (p.k === 'fish') {
+      const a = p.age / p.life; p.x = p.x0 + a * 8; p.y = p.y0 - 24 * a * (1 - a);
+      if (p.age >= p.life) ripples.push({ x: p.x, y: p.y0, age: 0 });
+    } else if (p.landed) {
+      if (p.floats) p.x += 5 * dt;
+    } else {
+      p.ph += dt * 3;
+      if (p.k === 'rain') { p.x -= (wind * 4 + 10) * dt; p.y += 90 * dt; }
+      else if (p.k === 'snow') { p.x += (wind * 2 + Math.sin(p.ph) * 3) * dt; p.y += p.vy * dt; }
+      else { p.x += (wind * 2.5 + Math.sin(p.ph) * 6) * dt; p.y += 9 * dt; }
+      if (p.y >= p.land) {
+        const water = inWater(p.x, p.y) && w[3] < .5;
+        if (p.k === 'rain' || p.k === 'snow') {
+          p.life = 0;
+          if (water && p.k === 'rain' && Math.random() < .3) ripples.push({ x: p.x, y: p.y, age: .5 });
+        } else {
+          p.landed = true; p.floats = water; p.life = p.age + (water ? 12 : 5);
+          if (water) ripples.push({ x: p.x, y: p.y, age: 0 });
+        }
+      }
+    }
+  }
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    if (p.age >= p.life || p.x < -30 || p.x > W + 30 || p.y < -5) parts.splice(i, 1);
+  }
+  for (let i = ripples.length - 1; i >= 0; i--) if ((ripples[i].age += dt) > 1.4) ripples.splice(i, 1);
+}
+
+function drawLitThings() {
+  for (const p of parts) {
+    if (p.k === 'smoke') {
+      const a = (1 - p.age / p.life) * .55, s = 1 + p.age * .35;
+      for (let dy = 0; dy < s; dy++) for (let dx = 0; dx < s; dx++) px(p.x + dx, p.y + dy, [.78, .78, .8], a, 0);
+    } else if (p.k === 'leaf' || p.k === 'petal') {
+      px(p.x, p.y, p.c, p.landed ? clamp(p.life - p.age) : 1);
+    } else if (p.k === 'snow') {
+      px(p.x, p.y, [.97, .98, 1], .9);
+      if (p.big) px(p.x + 1, p.y, [.97, .98, 1], .6);
+    } else if (p.k === 'rain') {
+      for (let s = 0; s < 3; s++) px(p.x + s * .4, p.y - s, [.7, .78, .88], .5, 0);
+    } else if (p.k === 'fish') {
+      px(p.x, p.y, [.85, .88, .9]); px(p.x - 1, p.y + 1, [.6, .65, .7]);
+    }
+  }
+  for (const r of ripples) {
+    const rx = 1 + r.age * 7, ry = rx * .3, a = (1 - r.age / 1.4) * .6;
+    for (let k = 0; k < 28; k++) {
+      const x = Math.floor(r.x + Math.cos(k / 28 * 6.283) * rx), y = Math.floor(r.y + Math.sin(k / 28 * 6.283) * ry);
+      if (x >= 0 && y >= 0 && x < W && y < H && reg[y * W + x] === 2) px(x, y, [.9, .95, 1], a);
+    }
+  }
+}
+
+function light() {
+  let amb = mix(mix([.2, .24, .44], [.3, .34, .52], w[3]), [1, 1, 1], Ld);
+  amb = mix(amb, [1, .66, .45], dusk * .45);
+  for (let i = 0; i < W * H; i++) if (reg[i]) {
+    const o = i * 3; img[o] *= amb[0]; img[o + 1] *= amb[1]; img[o + 2] *= amb[2];
+  }
+}
+
+function glow() {
+  const night = 1 - L, lamp = 1 - Ld, wW = w[3];
+  for (let y = 0; y < 50; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x;
+    if (reg[i] || HS[i] < .988) continue;
+    add(x, y, [.9, .92, 1], night * (.5 + .5 * Math.sin(t * 3 + HS[i] * 900)) * .8);
+  }
+  for (let y = 6; y < 22; y++) for (let x = 152; x < 170; x++) {
+    if (reg[y * W + x]) continue;
+    const d = Math.hypot(x - 160, y - 13), cut = Math.hypot(x - 162, y - 11.5);
+    if (d < 4.2 && cut > 3.6) add(x, y, [.95, .93, .8], night * 1.1);
+    else add(x, y, [.5, .55, .7], night * Math.exp(-d / 3) * .4);
+  }
+  if (L > 0) for (let y = Math.floor(sunY - 4); y <= sunY + 4; y++) for (let x = Math.floor(sunX - 4); x <= sunX + 4; x++) {
+    if (y < 0 || y >= H || x < 0 || x >= W || reg[y * W + x]) continue;
+    if (Math.hypot(x - sunX, y - sunY) < 3.2) add(x, y, [1, .92, .7], L * (1 - rain) * 1.2);
+  }
+  for (const [x0, y0, ww, hh] of WINDOWS) for (let y = y0; y < y0 + hh; y++) for (let x = x0; x < x0 + ww; x++)
+    add(x, y, [1, .7, .32], lamp * .95 + .05);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x;
+    if (reg[i] !== 2 || wW > .6) continue;
+    if (hash(x, y * 31 + Math.floor(t * 5 + HS[i] * 5)) > .972) add(x, y, [1, .95, .8], L * (1 - rain) * (1 - wW) * .55);
+    if (Math.abs(x - 160) < 7 && hash(x, y * 17 + Math.floor(t * 4 + HS[i] * 4)) > .88) add(x, y, [.8, .85, 1], night * (1 - wW) * .5);
+  }
+  for (const p of parts) if (p.k === 'fly') {
+    const b = clamp(Math.sin(p.ph + t * 2.5) * 1.6 - .4) * clamp(p.life - p.age) * clamp(p.age);
+    add(p.x, p.y, [.85, 1, .4], b);
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) add(p.x + dx, p.y + dy, [.85, 1, .4], b * .25);
+  }
+}
+
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map(v => ((v + .5) / 16 - .5) / (LEVELS - 1));
+function present() {
+  const d = out.data, q = LEVELS - 1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, o = i * 3, b = BAYER[(y & 3) * 4 + (x & 3)];
+    d[i * 4] = Math.round(clamp(img[o] + b) * q) / q * 255;
+    d[i * 4 + 1] = Math.round(clamp(img[o + 1] + b) * q) / q * 255;
+    d[i * 4 + 2] = Math.round(clamp(img[o + 2] + b) * q) / q * 255;
+    d[i * 4 + 3] = 255;
+  }
+  tctx.putImageData(out, 0, 0);
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(tiny, 0, 0, W * D, H * D);
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.fillStyle = mask; ctx.fillRect(0, 0, W * D, H * D);
+  hctx.clearRect(0, 0, haze.width, haze.height);
+  hctx.drawImage(tiny, 0, 0, haze.width, haze.height);
+  ctx.globalCompositeOperation = 'screen'; ctx.globalAlpha = .28; ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(haze, 0, 0, W * D, H * D);
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+}
+
+let hudAt = 0;
+function updateHud() {
+  const name = NAMES[w.indexOf(Math.max(...w))];
+  const when = L > .95 ? 'day' : fr < .62 ? 'dusk' : fr < .84 ? 'night' : 'dawn';
+  const count = k => parts.filter(p => p.k === k).length;
+  const bits = [['creek_cabin', ''], [name, ''], [when, rain > .3 ? ' + rain' : '']];
+  const extra = { leaves: count('leaf'), petals: count('petal'), snow: count('snow'), fireflies: count('fly'), smoke: count('smoke') };
+  hud.innerHTML = bits.map(([a, b]) => `<b>${a}</b>${b}`).join(' &middot; ') + ' &nbsp; ' +
+    Object.entries(extra).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(' &middot; ');
+}
+
+let paused = false, last = performance.now();
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  if (!paused) { t += dt; season(); step(dt); }
+  season();
+  background(); tree(); cabin(); drawLitThings(); light(); glow(); present();
+  if (now - hudAt > 250) { hudAt = now; updateHud(); }
+  requestAnimationFrame(frame);
+}
+const nextSeason = () => { t = (Math.floor(t / SEASON) + 1) * SEASON; };
+cv.addEventListener('click', nextSeason);
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { paused = !paused; e.preventDefault(); }
+  else if (e.code === 'ArrowRight') nextSeason();
+  else if (e.code === 'KeyN') t = Math.floor(t / SEASON) * SEASON + .7 * SEASON;
+});
+// ?t=seconds starts the loop at a given point (handy for screenshots)
+t = +new URLSearchParams(location.search).get('t') || 0;
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

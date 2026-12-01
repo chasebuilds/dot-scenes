@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dot Scenes</title>
+<style>
+  html, body { margin: 0; background: #07090b; color: #c9d1cc; font: 14px/1.5 ui-monospace, Consolas, monospace; }
+  main { max-width: 960px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 20px; color: #e8d9a8; margin: 0 0 4px; font-weight: normal; }
+  p { margin: 0 0 24px; color: #8f9c95; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+  a.card { display: block; color: inherit; text-decoration: none; border: 1px solid #1d2326; border-radius: 8px; overflow: hidden; background: #0d1013; }
+  a.card:hover { border-color: #e8d9a8; }
+  a.card img { display: block; width: 100%; aspect-ratio: 16/9; object-fit: cover; }
+  a.card span { display: block; padding: 10px 12px; }
+  a.card small { color: #8f9c95; }
+</style>
+</head>
+<body>
+<main>
+  <h1>dot scenes</h1>
+  <p>Small living places drawn in code and shown as dithered dots. Each one loops through the seasons, day and night.</p>
+  <div class="grid">
+    <a class="card" href="creek-cabin.html">
+      <img src="docs/creek-cabin.png" alt="A dotted log cabin by a creek with autumn hills and a tree">
+      <span>creek cabin<br><small>rain, fireflies, falling leaves, snow</small></span>
+    </a>
+  </div>
+</main>
+</body>
+</html>
